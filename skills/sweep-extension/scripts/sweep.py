@@ -1255,7 +1255,11 @@ def split_configs(text):
 
 def support(target, cfg):
     """None when the pair can run this system under test, else the skip reason."""
-    return sp.support({"type": target["type"], "token_env": target.get("token_env") or target.get("needs_token")}, cfg)
+    return sp.support(support_sut(target), cfg)
+
+
+def support_sut(target):
+    return {"type": target["type"], "token_env": target.get("token_env") or target.get("needs_token")}
 
 
 def sut_block(target):
@@ -1421,9 +1425,17 @@ def cmd_plan(args):
         print("    - %s (rev %s, %d checks)%s" % (c["case_id"], c.get("revision", 1), len(c.get("checks") or []), weak))
     print("  Configurations: %d" % len(ctx["configs"]))
     for cfg in ctx["configs"]:
+        why = sp.why_unsupported(support_sut(ctx["target"]), cfg) if cfg["skip_reason"] else None
         print("    - %s: %s / %s via %s%s" % (cfg["config_id"], cfg["agent"], cfg["model"], cfg["model_provider"],
-                                         "  [skipped: %s]" % cfg["skip_reason"] if cfg["skip_reason"] else ""))
+                                         "  [skipped: %s%s]" % (cfg["skip_reason"], ": " + why if why else "") if cfg["skip_reason"] else ""))
     print("  Attempts per cell: %d   Run cap: %d cell runs" % (ctx["attempts"], ctx["max_runs"]))
+    parent = ctx["sweep"].get("parent") or DEFAULT_PARENT
+    if any(c["model_provider"] == "cloudflare" for c in ctx["configs"]) or parent.get("model_provider") == "cloudflare":
+        print("  Cloudflare AI Gateway: the collection needs its gateway account id, gateway id and token (Settings, Bring Your Own Key). "
+              "This is not checked here; without them those cells end with no verdict.")
+    if parent.get("model_provider") != "cloudflare" and ctx["configs"] and all(c["model_provider"] == "cloudflare" for c in ctx["configs"]):
+        print("  Note: the orchestrator itself runs %s / %s via %s, not through the gateway. Set `parent:` in sweep.yaml to change that."
+              % (parent["agent"], parent["model"], parent["model_provider"]))
     print("  Planned runs: %d (case x configuration x attempt), carried by %d cell runs" % (n * len(running), len(running)))
     print("  Skipped runs: %d%s" % (n * len(skipped), " (%s)" % ", ".join(sorted({"%s: %s" % (c["config_id"], c["skip_reason"]) for c in skipped})) if skipped else ""))
     print("  Sandboxes: %d (one per cell run, plus one for the orchestrator)" % (len(running) + 1))
