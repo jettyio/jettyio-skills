@@ -99,6 +99,8 @@ A pair of one vendor's agent and another vendor's model (`claude-code` on a GLM 
 
 For an `mcp` target, tell the user up front which pairs cannot run. Jetty connects MCP servers, with their token, for `claude-code`, `codex`, `gemini-cli`, `antigravity` and `opencode`. It cannot for `pi`, which has no MCP client. A pair that cannot run stays in the plan as skipped with `unsupported_config`, so the grid shows what was left untested.
 
+**Cloudflare AI Gateway.** A pair written `@cloudflare` sends that cell's model traffic through the collection's own gateway. It is never a default: the user writes it. Through the gateway `claude-code` runs Anthropic models only, `codex` runs OpenAI models only, `opencode` and `pi` run both, and `gemini-cli` and `antigravity` do not route through it. A pair outside that is planned as skipped with `unsupported_config`, and the plan says why; tell the user up front, as for MCP. Two more things to say when a sweep uses the gateway: the collection must already hold the gateway's account id, gateway id and token (nothing here checks that), and the orchestrator run is not on the gateway unless `parent:` in `sweep.yaml` says so. The same model through the gateway and through another provider cannot be two pairs of one sweep, because they would share a configuration id.
+
 ## Step 4: Test cases
 
 Ask: generate, propose, or both. Default: generate.

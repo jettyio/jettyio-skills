@@ -73,6 +73,24 @@ class Plan(unittest.TestCase):
         self.assertEqual(sweep.support({"type": "mcp", "needs_token": False}, {"agent": "pi"}), "unsupported_config")
         self.assertIsNone(sweep.support({"type": "cli"}, {"agent": "codex"}))
 
+    def test_cloudflare_gateway_support_matrix(self):
+        cli = {"type": "cli"}
+        can = lambda pair: sp.support(cli, sp.parse_config(pair)) is None
+        self.assertEqual([can(p) for p in ("claude-code:anthropic/claude-sonnet-5.5@cloudflare", "codex:openai/gpt-6.1-sol@cloudflare",
+                                           "codex:gpt-6.1-sol@cloudflare", "opencode:anthropic/claude-haiku-5.5@cloudflare",
+                                           "opencode:openai/gpt-6.1-sol@cloudflare", "pi:anthropic/claude-haiku-5.5@cloudflare")], [True] * 6)
+        self.assertEqual([can(p) for p in ("codex:anthropic/claude-sonnet-5.5@cloudflare", "claude-code:openai/gpt-6.1-sol@cloudflare",
+                                           "gemini-cli:gemini-3.1-pro-preview@cloudflare", "antigravity:gemini-3.7-flash@cloudflare",
+                                           "opencode:google/gemini-4-neon@cloudflare", "opencode:z-ai/glm-5.4@cloudflare")], [False] * 6)
+        # The same pairs through another provider are not the gateway's business.
+        self.assertTrue(can("codex:anthropic/claude-sonnet-5.5@openrouter") and can("gemini-cli:gemini-3.1-pro-preview@google"))
+        self.assertIn("opencode, pi", sp.why_unsupported(cli, sp.parse_config("codex:anthropic/claude-sonnet-5.5@cloudflare")))
+        # Both rules hold for an MCP target: pi could use the gateway, but has no MCP client.
+        self.assertIn("no MCP client", sp.why_unsupported({"type": "mcp"}, sp.parse_config("pi:anthropic/claude-haiku-5.5@cloudflare")))
+        # A run's own choice is checked the same way: planned as skipped, never started.
+        got, _ = sp.effective_plan(plan(), "codex:anthropic/claude-sonnet-5.5@cloudflare,opencode:anthropic/claude-sonnet-5.5@cloudflare")
+        self.assertEqual([c["state"] for c in sp.build_cells(got)], ["skipped", "planned"])
+
     def test_config_shorthand(self):
         c = sweep.parse_config("claude-code:anthropic/claude-sonnet-5.5")
         self.assertEqual((c["config_id"], c["model_provider"]), ("claude-code_sonnet-5-5", "openrouter"))
