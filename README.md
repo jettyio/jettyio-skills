@@ -143,6 +143,7 @@ ln -s "$(pwd)/jettyio-skills/skills/jetty-setup"     ~/.gemini/antigravity/skill
 ln -s "$(pwd)/jettyio-skills/skills/create-runbook"  ~/.gemini/antigravity/skills/create-runbook
 ln -s "$(pwd)/jettyio-skills/skills/optimize-runbook" ~/.gemini/antigravity/skills/optimize-runbook
 ln -s "$(pwd)/jettyio-skills/skills/jetty"           ~/.gemini/antigravity/skills/jetty
+ln -s "$(pwd)/jettyio-skills/skills/sweep-extension" ~/.gemini/antigravity/skills/sweep-extension
 ```
 
 **MCP server:** add to `~/.gemini/antigravity/mcp_config.json`:
@@ -237,7 +238,7 @@ Once connected, your agent has access to 16 tools:
 
 ## Claude Code Skills
 
-The plugin adds three skills for richer Claude Code integration:
+The plugin adds these skills for richer Claude Code integration:
 
 ### `/jetty-setup` — Guided Onboarding
 Interactive wizard that handles account creation, API key storage, provider selection (OpenAI or Gemini), and runs a demo workflow — all in under 5 minutes.
@@ -256,6 +257,14 @@ Interactive wizard that handles account creation, API key storage, provider sele
 ### `/jetty create-runbook` — Guided Runbook Creator
 
 Interactive wizard that walks you through building a runbook step by step — choose an evaluation pattern, define parameters and secrets, and generate a complete runbook ready to run.
+
+### `/jetty:sweep-extension` — Compatibility Sweep for an Extension
+
+```
+/jetty:sweep-extension https://mcp.example.com/mcp
+```
+
+Takes one MCP server, public repo or CLI and builds a sweep: test cases, two runbooks registered as Jetty tasks, and the command that runs every case on every agent and model pair and reports a pass/fail grid. Asks at most five questions. Starts nothing without a go-ahead. Needs PyYAML or `uv`. See [`skills/sweep-extension/README.md`](skills/sweep-extension/README.md).
 
 ---
 
