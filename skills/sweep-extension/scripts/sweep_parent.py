@@ -49,6 +49,8 @@ REPORT_FILE = "sweep_report.json"
 GRID_FILE = "grid.md"
 PLAN_FILE = "plan.json"
 STILL_RUNNING = 3
+LAUNCH_INCOMPLETE = 4
+COLLECT_FAILED = 5
 
 # The agent runtimes Jetty runs, and how each reports its version.
 AGENT_VERSION_CMD = {"claude-code": "claude --version", "codex": "codex --version", "gemini-cli": "gemini --version",
@@ -59,6 +61,8 @@ MCP_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}  
 MCP_TOKEN_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}  # each gets the server's bearer token
 # The most cell runs one sweep may start, whatever a run's overrides ask for.
 MAX_CELL_RUNS = 60
+# The most cells (configurations x attempts) one sweep plans, started or skipped: every one is a column of the report.
+MAX_GRID_CELLS = 600
 
 
 def _ssl_context():
@@ -175,7 +179,9 @@ def parse_config(text):
 
 
 def split_configs(text):
-    return [parse_config(p) for p in re.split(r",(?=\s*[a-z][a-z-]*:)", text) if p.strip()]
+    """Every comma separates two configurations, so an entry that is not one is refused rather than
+    read as part of its neighbour's provider."""
+    return [parse_config(p) for p in text.split(",") if p.strip()]
 
 
 def config_text(cfg):
@@ -260,6 +266,10 @@ def effective_plan(base, configs=None, attempts=None, max_runs=None):
         if number != int(base.get("max_runs") or 0):
             changes.append("run cap: %d (compiled: %d)" % (number, int(base.get("max_runs") or 0)))
         plan["max_runs"] = number
+    grid = len(plan["configs"]) * int(plan.get("attempts") or 1)
+    if grid > MAX_GRID_CELLS:
+        raise ValueError("%d configurations x %d attempts is %d cells; one sweep plans at most %d. Lower attempts or name fewer configurations"
+                         % (len(plan["configs"]), int(plan.get("attempts") or 1), grid, MAX_GRID_CELLS))
     starting = len([c for c in build_cells(plan) if c["state"] == "planned"])
     if starting > MAX_CELL_RUNS:
         raise ValueError("this would start %d cell runs; one sweep starts at most %d. Lower attempts or max_runs, or name fewer configurations"
@@ -271,7 +281,14 @@ def effective_plan(base, configs=None, attempts=None, max_runs=None):
 def cmd_plan():
     """Write the plan this run uses to SWEEP_PLAN and to the results, from the compiled plan and the run's overrides."""
     out = os.environ.get("SWEEP_PLAN") or "plan.json"
-    if read_json(rpath(STATE_FILE)) and read_json(out):
+    if read_json(rpath(STATE_FILE)):
+        # The cells were built from the plan saved with the results: that plan stays the plan, whatever is asked now.
+        kept = read_json(rpath(PLAN_FILE))
+        if not isinstance(kept, dict) or not kept.get("configs"):
+            print("ABORT: this sweep has already started, but the plan it started with (%s) cannot be read. Its plan is not replaced." % rpath(PLAN_FILE))
+            return 2
+        if read_json(out) != kept:
+            write_json(out, kept)
         print("PLAN KEPT: this sweep has already started, so its plan is not changed.")
         return 0
     base = read_json(os.environ.get("SWEEP_PLAN_BASE") or "plan.base.json")
@@ -364,8 +381,8 @@ def existing_runs(api, plan, sweep_id):
     status, body = api.json("POST", path, {"param_key": "sweep_id", "param_value": sweep_id})
     found = {}
     if status != 200 or not isinstance(body, dict):
-        print("WARN: could not list earlier runs (http %s); relying on %s" % (status, STATE_FILE))
-        return found
+        # Without the list, a cell whose start was accepted but not saved would be started a second time.
+        raise SystemExit("ABORT: could not list this sweep's earlier runs (http %s), so no cell is started. Run `launch` again." % status)
     for t in body.get("trajectories") or []:
         v = ((t.get("init_params") or {}).get("vars") or {})
         key = "%s#%s" % (v.get("config_id"), v.get("attempt"))
@@ -448,11 +465,20 @@ def cmd_wait():
     max_wait = float(plan.get("max_wait_min") or 100) * 60
     retries = int(plan.get("retry_errors", 1))
     began = time.time()
+    if any(c["state"] == "planned" for c in state["cells"]):
+        print("LAUNCH_INCOMPLETE: %d cell(s) were never started. Run `launch` again, then `wait`."
+              % len([c for c in state["cells"] if c["state"] == "planned"]))
+        return LAUNCH_INCOMPLETE
     while True:
         open_cells = 0
         for cell in state["cells"]:
             if cell["state"] != "running":
                 continue
+            if time.time() - began > block:
+                # One slow answer per cell must not carry this call past the caller's own timeout.
+                save_state(state)
+                print("STILL_RUNNING (the wait block ended during a pass)")
+                return STILL_RUNNING
             launch = cell["launches"][-1]
             status, detail = child_detail(api, plan, launch["trajectory_id"])
             if status != 200 or not isinstance(detail, dict):
@@ -460,7 +486,8 @@ def cmd_wait():
                 continue
             if launch.get("vars_applied") is None:
                 v = ((detail.get("init_params") or {}).get("vars") or {})
-                launch["vars_applied"] = (v.get("config_id") == cell["config_id"] and v.get("sweep_id") == state["sweep_id"])
+                launch["vars_applied"] = (v.get("config_id") == cell["config_id"] and v.get("sweep_id") == state["sweep_id"]
+                                          and str(v.get("attempt")) == str(cell["attempt"]))
                 if not launch["vars_applied"]:
                     api.request("POST", "/api/v1/cancel/" + launch["workflow_id"])
                     launch["status"] = "cancelled"
@@ -475,7 +502,7 @@ def cmd_wait():
             if err is None:
                 cell.update(state="ended", error_class=None)
                 print("ENDED   %s (%s)" % (cell_key(cell), launch["trajectory_id"]))
-            elif len(cell["launches"]) <= retries:
+            elif len(cell["launches"]) <= retries and sum(len(c["launches"]) for c in state["cells"]) < MAX_CELL_RUNS:
                 launch["error_class"] = err
                 print("RETRY   %s: %s on %s; starting once more" % (cell_key(cell), err, launch["trajectory_id"]))
                 start_cell(api, plan, state, cell)
@@ -761,9 +788,13 @@ def find_file(outputs, name):
 def collect_cell(api, plan, cell):
     launch = cell["launches"][-1]
     tid = launch["trajectory_id"]
-    status, detail = child_detail(api, plan, tid)
-    if status != 200 or not isinstance(detail, dict):
-        return {"trajectory_id": tid}
+    for pause in (0, 2, 5):
+        time.sleep(pause)
+        status, detail = child_detail(api, plan, tid)
+        if status == 200 and isinstance(detail, dict):
+            break
+    else:
+        return {"trajectory_id": tid, "collect_error": "the run record could not be read (http %s)" % status}
     out = (((detail.get("steps") or {}).get("run") or {}).get("outputs") or {})
     ev = out.get("evaluation") or {}
     checks = ev.get("checks")
@@ -800,6 +831,13 @@ def cmd_aggregate():
     for cell in state["cells"]:
         if cell["state"] == "ended":
             cell_data[cell_key(cell)] = collect_cell(api, plan, cell)
+    unread = {key: data["collect_error"] for key, data in cell_data.items() if data.get("collect_error")}
+    if unread:
+        # A finished cell whose results could not be fetched is not a cell without results: write nothing and say so.
+        for key, why in unread.items():
+            print("COLLECT_FAILED %s: %s" % (key, why))
+        print("No report was written. Run `aggregate` again.")
+        return COLLECT_FAILED
     write_outputs(assemble_report(plan, state["sweep_id"], state["cells"], cell_data))
     return 0
 

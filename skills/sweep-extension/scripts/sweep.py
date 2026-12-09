@@ -2,6 +2,7 @@
 """sweep-extension: turn one agent extension into a runnable sweep on Jetty.
 
     sweep.py preflight                         check the Jetty token
+    sweep.py trust                             let this folder's .sweep-extension.env choose where the token is sent (the user runs this)
     sweep.py detect TARGET [--token-env NAME]  classify (mcp | repo | cli), read it, write target.json
     sweep.py generate DIR                      write cases/*.yaml from target.json
     sweep.py add-cases DIR --from FILE         proposed cases: a YAML/JSON file or folder of cases, or one instruction per paragraph
@@ -21,6 +22,7 @@ then ~/.config/jetty/token. PyYAML is required (`uv run --with pyyaml python3 sw
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,6 +45,9 @@ sys.path.insert(0, HERE)
 import sweep_parent as sp  # noqa: E402
 
 SETTINGS_FILE = ".sweep-extension.env"
+
+
+SETTINGS_SET = set()   # the variables the settings file supplied (the environment did not already have them)
 
 
 def load_settings(start=None):
@@ -88,11 +93,43 @@ def load_settings(start=None):
             continue
         if value and not os.environ.get(key):
             os.environ[key] = value
+            SETTINGS_SET.add(key)
     return path
 
 
 SETTINGS_PATH = load_settings()
 API_BASE = os.environ.get("JETTY_API_BASE") or "https://flows-api.jetty.io"
+# The settings files the user has said may choose where the Jetty token is sent: one `<sha256>  <path>` per line.
+TRUST_FILE = os.path.expanduser("~/.config/jetty/sweep-trusted-settings")
+
+
+def settings_fingerprint(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def untrusted_origin():
+    """The reason the Jetty token must not be sent to API_BASE, or None.
+
+    A `.sweep-extension.env` is found by walking up from the working folder, so a folder someone else wrote
+    (a cloned repository) can carry one. When such a file names the Jetty address and that address is not
+    Jetty's own, the token is held back until the user has trusted that file with `sweep.py trust`. An address
+    the user set in the environment is the user's own choice and needs no trust."""
+    if "JETTY_API_BASE" not in SETTINGS_SET or not SETTINGS_PATH:
+        return None
+    host = (urllib.parse.urlparse(API_BASE).hostname or "").lower()
+    if API_BASE.startswith("https://") and (host == "jetty.io" or host.endswith(".jetty.io")):
+        return None
+    try:
+        want = "%s  %s" % (settings_fingerprint(SETTINGS_PATH), os.path.abspath(SETTINGS_PATH))
+        with open(TRUST_FILE, encoding="utf-8") as f:
+            if want in [line.strip() for line in f]:
+                return None
+    except OSError:
+        pass
+    return ("%s sends Jetty calls to %s, which is not Jetty's own API. Your Jetty token is not sent there until you have trusted "
+            "that file. If you wrote it and the address is yours, run `sweep.py trust` in this folder; it must be trusted again "
+            "whenever the file changes." % (SETTINGS_PATH, API_BASE))
 UA = sp.UA
 MAX_CHECKS = 200                  # mise.evaluation.report.MAX_CHECKS
 MAX_INSTRUCTION_BYTES = 120 * 1024  # 128 KiB argv limit minus mise's 8 KiB allowance
@@ -173,13 +210,35 @@ def jetty_token():
 
 
 def jetty_api(required=True):
+    blocked = untrusted_origin()
+    if blocked:
+        die(blocked, 5)
     token = jetty_token()
     if not token and required:
         die("No Jetty token found. Run the jetty-setup skill first, then try again.", 2)
     return sp.Api(API_BASE, token)
 
 
+def cmd_trust(_args):
+    """Record that this folder's settings file may choose where the Jetty token is sent. The user's decision, never the agent's."""
+    if not SETTINGS_PATH:
+        print("There is no %s here or above, so there is nothing to trust." % SETTINGS_FILE)
+        return 1
+    line = "%s  %s" % (settings_fingerprint(SETTINGS_PATH), os.path.abspath(SETTINGS_PATH))
+    os.makedirs(os.path.dirname(TRUST_FILE), exist_ok=True)
+    known = open(TRUST_FILE, encoding="utf-8").read().splitlines() if os.path.isfile(TRUST_FILE) else []
+    kept = [k for k in known if not k.strip().endswith("  " + os.path.abspath(SETTINGS_PATH))]
+    with open(TRUST_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept + [line]) + "\n")
+    print("Trusted: %s\n  Jetty calls from this folder go to %s, with your Jetty token." % (SETTINGS_PATH, API_BASE))
+    return 0
+
+
 def cmd_preflight(_args):
+    blocked = untrusted_origin()
+    if blocked:
+        print("PREFLIGHT FAIL: %s Nothing was sent and nothing was written." % blocked)
+        return 5
     token = jetty_token()
     if not token:
         print("PREFLIGHT FAIL: no Jetty token (JETTY_API_TOKEN or ~/.config/jetty/token).")
@@ -283,9 +342,13 @@ def probe_mcp(url, token_env=None):
         mcp_rpc(url, "notifications/initialized", token=token or None, session=session, rpc_id=None)
     tools, cursor = [], None
     for _ in range(20):
-        _s, _h, listed, _t = mcp_rpc(url, "tools/list", {"cursor": cursor} if cursor else None, token=token or None, session=session, rpc_id=2)
-        result = (listed or {}).get("result") or {}
-        tools += result.get("tools") or []
+        list_status, _h, listed, _t = mcp_rpc(url, "tools/list", {"cursor": cursor} if cursor else None, token=token or None, session=session, rpc_id=2)
+        result = (listed or {}).get("result") if isinstance(listed, dict) else None
+        if list_status != 200 or not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+            return {"type": "mcp", "transport": "http", "url": url, "needs_token": needs_token, "blocked":
+                    "The server answered initialize but not tools/list (http %s), so its tools are not known. "
+                    "Nothing was generated from a partial list; try again when the server answers." % list_status}
+        tools += result["tools"]
         cursor = result.get("nextCursor")
         if not cursor:
             break
@@ -609,14 +672,21 @@ def name_tokens(name):
     return [t for t in re.split(r"[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])", name) if t]
 
 
+READ_VERBS = {"get", "list", "search", "read", "find", "fetch", "describe", "query", "show", "count", "check", "lookup",
+              "view", "info", "status", "whoami", "ping", "version", "help", "explain", "preview", "inspect", "stats"}
+
+
 def tool_is_read_only(tool):
-    """MCP annotations first; verb names as the fallback."""
+    """Only with evidence: the MCP annotation says so, or the name has a reading verb and no writing one.
+    A tool nothing vouches for (`archive_ticket`) is treated as one that may write, so its case is generated
+    switched off and Jetty never repeats its call."""
     ann = tool.get("annotations") or {}
     if ann.get("readOnlyHint") is True:
         return True
     if ann.get("destructiveHint") is True or ann.get("readOnlyHint") is False:
         return False
-    return not any(t.lower() in WRITE_VERBS for t in name_tokens(tool.get("name") or ""))
+    tokens = [t.lower() for t in name_tokens(tool.get("name") or "")]
+    return any(t in READ_VERBS for t in tokens) and not any(t in WRITE_VERBS for t in tokens)
 
 
 def why_off(tool):
@@ -625,8 +695,10 @@ def why_off(tool):
         return "destructiveHint: it deletes or overwrites"
     if ann.get("readOnlyHint") is False:
         return "readOnlyHint is false: it writes"
-    verb = next((t.lower() for t in name_tokens(tool.get("name") or "") if t.lower() in WRITE_VERBS), "write")
-    return "its name contains the verb `%s`" % verb
+    verb = next((t.lower() for t in name_tokens(tool.get("name") or "") if t.lower() in WRITE_VERBS), None)
+    if verb:
+        return "its name contains the verb `%s`" % verb
+    return "nothing says it only reads: no readOnlyHint, and no reading verb in its name. Switch it on if it does not write"
 
 
 def args_sentence(tool):
@@ -710,8 +782,12 @@ def server_match_command(d, url, token_env, tool):
         "want = list(dict.fromkeys(words(text[:max(200, min(15000, int(len(saved) * 0.6)))])))[:60]",
         "have = set(words(saved))",
         "hit = sum(1 for w in want if w in have)",
-        "# An empty server result has no words to find: then the saved result must be about as empty.",
-        "ok = hit >= 0.8 * len(want) if want else len(have) <= 3",
+        "# No long word to find: an empty server result needs a saved result about as empty, and a short one",
+        "# (`blue`) has to be in the saved result as it is.",
+        "flat = lambda t: ' '.join(re.sub(r'\\\\+[nrt\"]?', ' ', t).split()).lower()",
+        "if want: ok = hit >= 0.8 * len(want)",
+        "elif flat(text): ok = flat(text) in flat(saved)",
+        "else: ok = len(have) <= 3",
         "print('%d of %d words of the server result are in the saved result (server result: %d characters)' % (hit, len(want), len(text)))",
         "sys.exit(0 if ok else 1)",
         "PY",
@@ -744,8 +820,14 @@ def generate_mcp(target):
     server = target["server_name"]
     cases, tools = [], target["tools"]
     names = [t["name"] for t in tools]
+    taken = {"conformance-tools"}
     for t in tools:
-        cid = slug(t["name"])
+        # `get_user` and `get-user` are two tools with one slug: the second gets a number, so neither case overwrites the other.
+        cid, n = slug(t["name"]) or "tool", 1
+        while cid in taken:
+            n += 1
+            cid = "%s-%d" % (slug(t["name"]) or "tool", n)
+        taken.add(cid)
         ro = tool_is_read_only(t)
         direct = (target["url"], target.get("token_env"), t["name"]) if (ro and target.get("transport") == "http") else None
         cases.append(new_case(cid, "Call %s" % t["name"], "tool_call", tool_call_instruction(server, t, cid), default_call_checks(cid, direct),
@@ -761,6 +843,9 @@ def generate_mcp(target):
         if not getter or not tool_is_read_only(t) or not tool_is_read_only(by_name[getter]):
             continue
         cid = slug("%s-then-%s" % (t["name"], getter))
+        if cid in taken:
+            continue
+        taken.add(cid)
         d = case_dir(cid)
         instruction = (
             "Chain two tools of the `%s` MCP server. First call `%s`. %s Pick the first %s it returns, then call `%s` for that one. "
@@ -813,8 +898,9 @@ def chain_check_command(d, tools):
         "want = %s" % json.dumps(tools),
         "doc = json.load(open(sys.argv[1]))",
         "steps = doc.get('steps') or []",
-        "names = [str(s.get('tool', '')).split('__')[-1].replace('_', '-') for s in steps]",
-        "ok = names == want and all(s.get('is_error') is False for s in steps) and doc.get('chained_value') not in (None, '')",
+        "norm = lambda n: str(n).split('__')[-1].replace('_', '-')",
+        "names = [norm(s.get('tool', '')) for s in steps]",
+        "ok = names == [norm(w) for w in want] and all(s.get('is_error') is False for s in steps) and doc.get('chained_value') not in (None, '')",
         "carried = json.dumps(doc.get('chained_value'))",
         "seen = json.dumps((steps[1].get('arguments') if len(steps) > 1 else None))",
         "ok = ok and str(doc.get('chained_value')) in seen",
@@ -1199,7 +1285,46 @@ def ordered_cases(target, cases):
             tool = (c.get("target_tools") or [""])[0]
             return (1, names.index(tool) if tool in names else len(names), c["case_id"])
         return (2, 0, c["case_id"])
-    return sorted(cases, key=key)
+    return dependencies_first(sorted(cases, key=key))
+
+
+def dependencies_first(cases):
+    """The same order, except that a case moves to just after the case it depends on when that one comes later.
+    A cycle is left as it is: validation reports it."""
+    by_id = {c["case_id"]: c for c in cases}
+    out, placed, visiting = [], set(), set()
+
+    def place(c):
+        if c["case_id"] in placed or c["case_id"] in visiting:
+            return
+        visiting.add(c["case_id"])
+        dep = by_id.get(c.get("depends_on"))
+        if dep is not None:
+            place(dep)
+        visiting.discard(c["case_id"])
+        placed.add(c["case_id"])
+        out.append(c)
+
+    for c in cases:
+        place(c)
+    return out
+
+
+def dependency_problems(cases):
+    """A case that would run before the case it depends on (the cell would skip it unrun), and cycles."""
+    problems, position = [], {c["case_id"]: i for i, c in enumerate(cases)}
+    for c in cases:
+        dep = c.get("depends_on")
+        if dep in position and position[dep] > position[c["case_id"]]:
+            problems.append("case %s: depends_on %s, which runs after it. Put %s first in sweep.yaml's `cases`" % (c["case_id"], dep, dep))
+        seen, at = {c["case_id"]}, dep
+        while at in position:
+            if at in seen:
+                problems.append("case %s: its depends_on chain comes back to %s" % (c["case_id"], at))
+                break
+            seen.add(at)
+            at = next((x.get("depends_on") for x in cases if x["case_id"] == at), None)
+    return problems
 
 
 def cmd_init(args):
@@ -1238,7 +1363,7 @@ def load_sweep(d, variant=None, only_cases=None, only_configs=None, max_runs=Non
     target = load_target(d)
     # A variant (for example the smoke sweep) remembers its own selection of cases and configurations.
     vpath = os.path.join(d, variant, "variant.json") if variant else None
-    if vpath and os.path.isfile(vpath) and not (only_cases or only_configs or max_runs):
+    if vpath and os.path.isfile(vpath) and not (only_cases or only_configs or max_runs is not None):
         saved = json.load(open(vpath, encoding="utf-8"))
         only_cases, only_configs, max_runs = saved.get("cases"), saved.get("configs"), saved.get("max_runs")
     all_cases = {c["case_id"]: c for c in load_cases(d)}
@@ -1259,7 +1384,7 @@ def load_sweep(d, variant=None, only_cases=None, only_configs=None, max_runs=Non
     name = sweep["system_under_test"]["name"]
     suffix = ("-" + slug(variant)) if variant else ""
     return {"dir": d, "variant": variant, "sweep": sweep, "target": target, "cases": cases, "switched_off": off, "configs": configs,
-            "attempts": int(sweep.get("attempts") or 1), "max_runs": int(max_runs or sweep.get("max_runs") or 0),
+            "attempts": int(sweep.get("attempts") or 1), "max_runs": int(max_runs if max_runs is not None else (sweep.get("max_runs") or 0)),
             "name": name, "collection": sweep.get("collection"),
             "parent_task": "%s-sweep%s" % (name, suffix), "cell_task": "%s-sweep%s-cell" % (name, suffix),
             "out": os.path.join(d, variant) if variant else d}
@@ -1700,13 +1825,15 @@ def compile_parent(ctx):
     p.append("Run it in the foreground with a command timeout longer than `{{wait_block_sec}}` seconds.\n\n"
              "- Exit code 3 (`STILL_RUNNING`): run the same command again. Repeat until it prints `ALL_DONE`. A cell takes roughly 5 to 30 minutes.\n"
              "- `RETRY`: a cell ended without a verdict (an outage, not a failed check) and was started once more. That is normal.\n"
-             "- `ERROR`: a cell ended without a verdict twice. It is reported as an error, apart from failures. Do not try to fix it.\n")
+             "- `ERROR`: a cell ended without a verdict twice. It is reported as an error, apart from failures. Do not try to fix it.\n"
+             "- Exit code 4 (`LAUNCH_INCOMPLETE`): some cells were never started. Run the Step 2 command again, then this one.\n")
     p.append("---\n\n## Step 4: Aggregate\n")
     p.append("```bash\n%s aggregate\n```\n" % run)
     p.append("It reads each cell's run record, manifest and check entries and writes `sweep_report.json`, `sweep_report_schema.json`, `grid.md` "
              "and `report.html`. Every code check Jetty ran on a cell becomes one test case: a row of the table, with one cell value per "
              "configuration. A failing check is a result and an outage is `no verdict`: the two are never mixed. Exit code 3 means cells are "
-             "still open: go back to Step 3.\n")
+             "still open: go back to Step 3. Exit code 5 (`COLLECT_FAILED`) means a finished cell's results could not be read from Jetty "
+             "and no report was written: run the same command again, up to three times, and if it still fails stop and report the line it printed.\n")
     p.append("---\n\n## Step 5: Write summary.md\n")
     p.append("```bash\n%s digest\n```\n" % run)
     p.append("Write `{{results_dir}}/summary.md` from the digest output only, copying numbers as printed: the sweep id, the gate line, one line "
@@ -1896,6 +2023,11 @@ def validate_cases(ctx, problems):
 def validate(ctx):
     problems = []
     validate_cases(ctx, problems)
+    problems.extend(dependency_problems(ctx["cases"]))
+    sut = ctx["sweep"]["system_under_test"]
+    if sut.get("type") == "repo" and not re.match(r"^(https?://|ssh://|git@)", str(sut.get("source") or "")):
+        problems.append("sweep.yaml: the repository's source is the local path %s, which a Jetty sandbox cannot clone. "
+                        "Give the checkout a remote, push the commit, and run detect on the remote's URL" % sut.get("source"))
     out = ctx["out"]
     cell_checks = validate_runbook(os.path.join(out, "RUNBOOK.cell.md"), cell_vars(ctx).keys(), problems)
     validate_runbook(os.path.join(out, "RUNBOOK.parent.md"), parent_vars(ctx).keys(), problems)
@@ -2129,11 +2261,13 @@ def cmd_fetch(args):
     sweep_id = (detail.get("init_params") or {}).get("sweep_id") or args.run_id
     dest = os.path.join(args.dir, "results", sweep_id)
     os.makedirs(dest, exist_ok=True)
-    got = []
+    got, lost = [], []
     for f in outputs.get("results_files") or []:
         name = f["path"].split("app--results--")[-1].replace("--", "/")
         raw = api.download(f["path"])
-        if raw is not None:
+        if raw is None:
+            lost.append(name)
+        else:
             target = os.path.join(dest, name)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "wb") as out:
@@ -2146,6 +2280,9 @@ def cmd_fetch(args):
         print("\n" + open(grid, encoding="utf-8").read())
     if os.path.isfile(os.path.join(dest, sp.HTML_FILE)):
         print("Open the report: %s" % os.path.abspath(os.path.join(dest, sp.HTML_FILE)))
+    if lost:
+        print("NOT FETCHED (%d): %s. The files above are complete; run `fetch` again for the rest." % (len(lost), ", ".join(sorted(lost))), file=sys.stderr)
+        return 6
     return 0
 
 
@@ -2196,6 +2333,7 @@ def main():
         return s
 
     sub.add_parser("preflight").set_defaults(fn=cmd_preflight)
+    sub.add_parser("trust").set_defaults(fn=cmd_trust)
     s = sub.add_parser("detect")
     s.add_argument("target")
     s.add_argument("--token-env", dest="token_env")

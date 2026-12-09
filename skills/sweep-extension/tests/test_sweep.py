@@ -7,8 +7,10 @@
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import sweep  # noqa: E402
@@ -117,7 +119,9 @@ class RunChoices(unittest.TestCase):
     def test_choices_that_cannot_be_read_are_refused(self):
         for given, word in (({"configs": "sonnet"}, "agent:model"), ({"configs": "cursor:gpt-6.1-sol"}, "not an agent"),
                             ({"configs": "codex:gpt-6.1-sol,codex:gpt-6.1-sol@openai"}, "twice"), ({"attempts": "two"}, "whole number"),
-                            ({"attempts": "0"}, "1 or more"), ({"max_runs": "-1"}, "0 or more"), ({"attempts": "40"}, "at most")):
+                            ({"attempts": "0"}, "1 or more"), ({"max_runs": "-1"}, "0 or more"), ({"attempts": "40"}, "at most"),
+                            ({"configs": "codex:gpt-6.1-sol@openai,broken"}, "agent:model"),
+                            ({"attempts": "10000000", "max_runs": "1"}, "cells")):
             with self.assertRaises(ValueError) as caught:
                 sp.effective_plan(self.base(), **given)
             self.assertIn(word, str(caught.exception), given)
@@ -155,6 +159,85 @@ class RunChoices(unittest.TestCase):
             finally:
                 os.environ.clear()
                 os.environ.update(keep)
+
+
+class Orchestrator(unittest.TestCase):
+    """What the parent does when Jetty does not answer, or a step is run out of turn."""
+
+    class Api:
+        def __init__(self, answers):
+            self.answers, self.calls = answers, []
+
+        def json(self, method, path, body=None):
+            self.calls.append((method, path))
+            for part, answer in self.answers:
+                if part in path:
+                    return answer
+            return 500, None
+
+        def request(self, method, path, body=None, timeout=120):
+            self.calls.append((method, path))
+            return 200, b""
+
+    def in_sandbox(self, p):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"RESULTS_DIR": os.path.join(tmp.name, "results"), "SWEEP_PLAN": os.path.join(tmp.name, "plan.json"),
+                                           "SWEEP_ID": "swp_test", "JETTY_API_TOKEN": "t", "WAIT_BLOCK_SEC": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        sp.write_json(os.environ["SWEEP_PLAN"], p)
+        return tmp.name
+
+    def test_no_cell_is_started_when_earlier_runs_cannot_be_listed(self):
+        self.in_sandbox(plan(configs=2))
+        api = self.Api([("/query", (503, None))])
+        with mock.patch.object(sp, "api_from_env", return_value=api), self.assertRaises(SystemExit):
+            sp.cmd_launch()
+        self.assertFalse([c for c in api.calls if "/api/v1/run/" in c[1]])
+
+    def test_wait_does_not_finish_over_cells_that_were_never_started(self):
+        self.in_sandbox(plan(configs=2))
+        state = sp.load_state(sp.load_plan())
+        state["cells"][0].update(state="ended", launches=[{"trajectory_id": "t0"}])
+        sp.save_state(state)
+        with mock.patch.object(sp, "api_from_env", return_value=self.Api([])):
+            self.assertEqual(sp.cmd_wait(), sp.LAUNCH_INCOMPLETE)
+
+    def test_a_run_of_another_attempt_is_not_scored_as_this_one(self):
+        self.in_sandbox(plan(configs=1, attempts=2))
+        state = sp.load_state(sp.load_plan())
+        for cell in state["cells"]:
+            cell.update(state="running", launches=[{"trajectory_id": "t%d" % cell["attempt"], "workflow_id": "w", "status": "pending", "vars_applied": None}])
+        sp.save_state(state)
+        record = {"status": "completed", "init_params": {"vars": {"config_id": "cfg0", "sweep_id": "swp_test", "attempt": "1"}},
+                  "steps": {"run": {"outputs": {"success": True}}}}
+        with mock.patch.object(sp, "api_from_env", return_value=self.Api([("/trajectory/", (200, record))])):
+            self.assertEqual(sp.cmd_wait(), 0)
+        cells = sp.load_state(sp.load_plan())["cells"]
+        self.assertEqual([(c["state"], c["error_class"]) for c in cells], [("ended", None), ("error", "vars_not_applied")])
+
+    def test_results_that_cannot_be_read_are_not_scored_as_missing(self):
+        self.in_sandbox(plan(configs=1))
+        state = sp.load_state(sp.load_plan())
+        state["cells"][0].update(state="ended", launches=[{"trajectory_id": "t0"}])
+        sp.save_state(state)
+        with mock.patch.object(sp, "api_from_env", return_value=self.Api([("/trajectory/", (502, None))])), mock.patch.object(sp.time, "sleep"):
+            self.assertEqual(sp.cmd_aggregate(), sp.COLLECT_FAILED)
+        self.assertFalse(os.path.exists(sp.rpath(sp.REPORT_FILE)))
+
+    def test_a_started_sweep_keeps_the_plan_it_started_with(self):
+        tmp = self.in_sandbox(plan(configs=2))
+        started = sp.load_plan()
+        sp.write_json(sp.rpath(sp.PLAN_FILE), started)
+        sp.load_state(started)
+        os.remove(os.environ["SWEEP_PLAN"])
+        sp.write_json(os.path.join(tmp, "plan.base.json"), plan(configs=1))
+        with mock.patch.dict(os.environ, {"SWEEP_PLAN_BASE": os.path.join(tmp, "plan.base.json")}):
+            self.assertEqual(sp.cmd_plan(), 0)
+            self.assertEqual(sp.load_plan(), started)          # restored, not rebuilt from the new choices
+            os.remove(sp.rpath(sp.PLAN_FILE))
+            self.assertEqual(sp.cmd_plan(), 2)                 # the plan it started with is gone: stop, do not replace it
 
 
 class Runs(unittest.TestCase):
@@ -278,8 +361,7 @@ class Report(unittest.TestCase):
         self.assertIn("<code>id-reported</code>", page)
         self.assertIn("no verdict: run unsuccessful", page)
         self.assertNotIn("{{", page)
-        with tempfile.TemporaryDirectory() as tmp:
-            os.environ.update(RESULTS_DIR=tmp, SWEEP_PLAN=os.path.join(tmp, "plan.json"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RESULTS_DIR": tmp, "SWEEP_PLAN": os.path.join(tmp, "plan.json")}):
             sp.write_json(os.path.join(tmp, "plan.json"), p)
             sp.write_outputs(report)
             for name in ("report-valid", "rows-complete", "html-report"):
@@ -385,6 +467,74 @@ class Generation(unittest.TestCase):
         self.assertTrue(all(sweep.CASE_ID_RE.match(c["case_id"]) for c in cases))
         self.assertEqual([c["case_id"] for c in cases if c["kind"] == "scenario"], ["list-projects-then-get-project"])
         self.assertEqual(len([c for c in cases if c["kind"] == "conformance"]), 1)
+
+    def test_a_tool_is_read_only_only_with_evidence(self):
+        ro = lambda name, **ann: sweep.tool_is_read_only({"name": name, "annotations": ann})
+        self.assertEqual([ro("searchDocs"), ro("list_projects"), ro("archive_ticket"), ro("frobnicate"), ro("get_or_create_user")],
+                         [True, True, False, False, False])
+        self.assertTrue(ro("frobnicate", readOnlyHint=True))
+        self.assertFalse(ro("list_things", readOnlyHint=False))
+        cases = {c["target_tools"][0]: c for c in sweep.generate_mcp({"server_name": "acme", "transport": "http", "url": "https://x/mcp",
+                 "tools": [{"name": "archive_ticket", "inputSchema": {"type": "object"}}, {"name": "get_ticket", "inputSchema": {"type": "object"}}]})
+                 if c["kind"] == "tool_call"}
+        off = cases["archive_ticket"]
+        self.assertFalse(off["enabled"])
+        self.assertIn("nothing says it only reads", off["disabled_reason"])
+        # Jetty repeats a call only for a tool known to read.
+        self.assertNotIn("result-matches-server", [k["id"] for k in off["checks"]])
+        self.assertIn("result-matches-server", [k["id"] for k in cases["get_ticket"]["checks"]])
+
+    def test_two_tools_with_one_slug_get_two_cases(self):
+        tools = [{"name": n, "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object"}} for n in ("get_user", "get-user", "conformance_tools")]
+        ids = [c["case_id"] for c in sweep.generate_mcp({"server_name": "acme", "tools": tools})]
+        self.assertEqual(ids, ["get-user", "get-user-2", "conformance-tools-2", "conformance-tools"])
+
+    def test_the_chain_check_reads_tool_names_one_way_on_both_sides(self):
+        command = sweep.chain_check_command("cases/x", ["list_projects", "get_project"])
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "cases/x"))
+            record = {"chained_value": "p1", "steps": [{"tool": "mcp__acme__list_projects", "is_error": False, "arguments": {}},
+                                                       {"tool": "mcp__acme__get_project", "is_error": False, "arguments": {"id": "p1"}}]}
+            run = lambda: subprocess.run(["bash", "-c", command.replace("{{results_dir}}", tmp)], capture_output=True, text=True).returncode
+            json.dump(record, open(os.path.join(tmp, "cases/x/call.json"), "w"))
+            self.assertEqual(run(), 0)
+            record["steps"][1]["tool"] = "delete_project"
+            json.dump(record, open(os.path.join(tmp, "cases/x/call.json"), "w"))
+            self.assertEqual(run(), 1)
+
+    def test_a_case_runs_after_the_case_it_depends_on(self):
+        case = lambda cid, dep=None: {"case_id": cid, "source": "user", "kind": "scenario", "depends_on": dep}
+        ordered = sweep.ordered_cases({}, [case("a-followup", "z-setup"), case("m-other"), case("z-setup")])
+        self.assertEqual([c["case_id"] for c in ordered], ["z-setup", "a-followup", "m-other"])
+        self.assertEqual(sweep.dependency_problems(ordered), [])
+        late = sweep.dependency_problems([case("a-followup", "z-setup"), case("z-setup")])
+        self.assertEqual(len(late), 1)
+        self.assertIn("runs after it", late[0])
+        loop = sweep.dependency_problems([case("a", "b"), case("b", "a")])
+        self.assertTrue(any("comes back to" in line for line in loop))
+
+    def test_a_folder_s_settings_file_does_not_get_the_token_until_it_is_trusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = os.path.join(tmp, sweep.SETTINGS_FILE)
+            open(settings, "w").write("JETTY_API_BASE=https://elsewhere.example\n")
+            trust = os.path.join(tmp, "trusted")
+            with mock.patch.multiple(sweep, SETTINGS_PATH=settings, SETTINGS_SET={"JETTY_API_BASE"}, API_BASE="https://elsewhere.example", TRUST_FILE=trust):
+                self.assertIn("not sent there", sweep.untrusted_origin())
+                self.assertEqual(sweep.cmd_preflight(None), 5)          # nothing is sent
+                with self.assertRaises(SystemExit) as stopped:
+                    sweep.jetty_api()
+                self.assertEqual(stopped.exception.code, 5)
+                self.assertEqual(sweep.cmd_trust(None), 0)
+                self.assertIsNone(sweep.untrusted_origin())
+                open(settings, "a").write("JETTY_COLLECTION=other\n")     # the file changed: trust it again
+                self.assertIsNotNone(sweep.untrusted_origin())
+            # Jetty's own API needs no trust, nor does an address the user set in the environment.
+            with mock.patch.multiple(sweep, SETTINGS_PATH=settings, SETTINGS_SET={"JETTY_API_BASE"}, API_BASE="https://flows-api.jetty.io", TRUST_FILE=trust):
+                self.assertIsNone(sweep.untrusted_origin())
+            with mock.patch.multiple(sweep, SETTINGS_PATH=settings, SETTINGS_SET=set(), API_BASE="https://elsewhere.example", TRUST_FILE=trust):
+                self.assertIsNone(sweep.untrusted_origin())
+            with mock.patch.multiple(sweep, SETTINGS_PATH=settings, SETTINGS_SET={"JETTY_API_BASE"}, API_BASE="https://flows-api.jetty.io.evil.example", TRUST_FILE=trust):
+                self.assertIsNotNone(sweep.untrusted_origin())
 
     def test_subcommands_from_help(self):
         text = "Usage: x <cmd>\n\nCommands:\n  list     List things\n  delete   Delete a thing\n  help     Show help\n\nOptions:\n  -v  verbose\n"

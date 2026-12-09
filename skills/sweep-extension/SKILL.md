@@ -12,7 +12,7 @@ Everything mechanical is done by `scripts/sweep.py`, which sits next to this fil
 
 Three rules hold throughout:
 
-- **Ask at most five questions, each with a default.** The five are configurations, test cases, attempts, run cap, and the go-ahead on the plan. Never ask what the target is: classify it. With `AskUserQuestion` unavailable (Codex, Gemini CLI, Cursor), ask each as a plain text question.
+- **Ask at most five questions to build the sweep, each with a default.** The five are configurations, test cases, attempts, run cap, and the go-ahead on the plan. Never ask what the target is: classify it. Consent is asked for apart from those five and is never folded into them or skipped: before starting a local command the user gave as an MCP server, before storing a token in the collection, when a credential is missing, and before every run that spends money. With `AskUserQuestion` unavailable (Codex, Gemini CLI, Cursor), ask each as a plain text question.
 - **Write nothing until preflight passes, and register nothing until the plan is accepted.**
 - **A failing check is a result. An outage is an error with no verdict.** Never describe a cell that did not finish as a broken extension, and never retry a case to make a check pass.
 
@@ -44,6 +44,8 @@ python3 <skill-dir>/scripts/sweep.py preflight
 
 Exit code 2 means there is no working Jetty token. Tell the user to run the `jetty-setup` skill and stop. Write nothing.
 
+Exit code 5 means the folder's `.sweep-extension.env` points at an address that is not Jetty's own and the user has not trusted that file, so the token was not sent. Show the user the file's path and the address, and stop. Trusting it is their decision: they run `python3 <skill-dir>/scripts/sweep.py trust` in that folder themselves. Never run `trust` for them, and never work around it by setting the address in the environment.
+
 The collection is the token's scope, as preflight prints it. If the token is not scoped to one collection, use `JETTY_COLLECTION`, then the collection the user named, or ask.
 
 ## Step 2: Target
@@ -56,11 +58,13 @@ It classifies the argument without a question and prints what it found: type, ve
 
 | Type | Detected when | Read |
 |------|---------------|------|
-| `mcp` | A URL that answers an MCP `initialize`, or a config block with `command` and `args` | `tools/list`: names, descriptions, input schemas, annotations |
+| `mcp` | A URL that answers an MCP `initialize`, or a config block with `command` and `args` (a local server: see below) | `tools/list`: names, descriptions, input schemas, annotations |
 | `repo` | A git URL, or a local path with a manifest | README examples, the test command, the commit |
 | `cli` | A command name or an install one-liner | `--help` and the version |
 
-- `BLOCKED` with exit code 3: the MCP needs a credential. Ask which environment variable holds a bearer token and run detect again with `--token-env`. That variable must exist locally now and as a collection environment variable on Jetty later. If the server offers only an interactive OAuth login, it cannot run headless: say so and stop.
+- **A config block with a `command` is a program that detect starts on this machine,** with the user's environment. Before running detect on one, show the user the exact command and arguments and get a yes. A URL needs no such question.
+- `BLOCKED` with exit code 3: the MCP needs a credential, or it answered `initialize` but not `tools/list` (the message says which; for the second, try again later and generate nothing from a partial list).
+- For a credential: ask which environment variable holds a bearer token and run detect again with `--token-env`. That variable must exist locally now and as a collection environment variable on Jetty later. If the server offers only an interactive OAuth login, it cannot run headless: say so and stop.
 - `AMBIGUOUS`: the one case where you ask which type is meant.
 - A CLI that is not installed locally has no subcommands read. Offer to install it, or go on with provided cases.
 
@@ -157,7 +161,7 @@ Then the review itself:
 1. **Pin arguments.** A generated `tool_call` case tells the agent to find valid values on its own. Where you can name a real object (a project, a record id), add `arguments:` to the case file so every configuration makes the same call.
 2. **Add a check that proves the outcome.** The default checks only show that the agent saved a well-formed record, which is the agent's own word. Where the tool's result must contain something you know (a name, an id), add a `command` check on the result. Where the tool has a visible side effect, add a `command` check that reads it back with its own credential, listed under `secrets:`.
 3. **Switch off what cannot be tested here.** A tool that needs an object the account does not have gets `enabled: false` and a `disabled_reason`.
-4. **Leave writes off.** Any tool or subcommand that writes or deletes is generated switched off. Only the user turns one on.
+4. **Leave writes off.** Any tool or subcommand that writes or deletes is generated switched off, and so is an MCP tool that nothing vouches for: no `readOnlyHint`, and no reading verb in its name. Its `disabled_reason` says which. Only the user turns one on; when they say a switched-off tool only reads, switch it on and add `result-matches-server` by generating again or by hand.
 5. For proposed cases, read each one's checks. A case with `checks_drafted: true` has only "an answer was saved": draft a real check for it, show it, and remove the flag once the user confirms. A case with only `expect` patterns is checked against the agent's own answer, so where the outcome can be read back (a file, a record, a repository), add a `command` check that does.
 
 Show the table and let the user remove or edit rows. A case with no gating code check is labelled a weak check and does not count toward the gate.
@@ -181,11 +185,11 @@ checks:
   - {id: id-reported, name: The answer names a ticket id, gating: true,
      use: regex_present, glob: cases/create-ticket/answer.md, pattern: "DEMO-[0-9]+"}
   - {id: ticket-exists, name: The ticket exists in the tracker, gating: true,
-     command: "python3 {{assets_dir}}/ticket_exists.py {{results_dir}}/cases/create-ticket/answer.md",
+     command: "id=$(grep -oE 'DEMO-[0-9]+' {{results_dir}}/cases/create-ticket/answer.md | head -1) && curl -sf -H \"Authorization: Bearer $TRACKER_TOKEN\" https://tracker.example.com/api/tickets/$id > /dev/null",
      secrets: [TRACKER_TOKEN]}
 ```
 
-A check is either a built-in (`use:` one of `file_exists`, `json_valid`, `min_size`, `regex_present`, `regex_absent`; paths relative to the results directory) or a shell `command:` that exits 0 to pass. `applies_to: [agent, ...]` limits a check to some agents. Jetty runs every check after the agent has exited. A check sees the results directory and the secrets it names. It does not see the agent's session or its MCP servers, so a case must save whatever it wants checked.
+A check is either a built-in (`use:` one of `file_exists`, `json_valid`, `min_size`, `regex_present`, `regex_absent`; paths relative to the results directory) or a shell `command:` that exits 0 to pass. `applies_to: [agent, ...]` limits a check to some agents. Jetty runs every check after the agent has exited. A check's command is the whole check: write it inline, because nothing but the runbook is uploaded and a script file of yours is not in the sandbox. A check sees the results directory and the secrets it names. It does not see the agent's session or its MCP servers, so a case must save whatever it wants checked.
 
 ## Step 5: Attempts and Step 6: Run cap
 
