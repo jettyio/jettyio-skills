@@ -222,6 +222,20 @@ python3 <skill-dir>/scripts/sweep.py register sweeps/<sut-name>    # both tasks
 
 Print the command that starts the sweep, as `register` prints it.
 
+### What a run can change
+
+The parent task carries three choices as its own parameters, so they show in Jetty's run form and anyone who can run the task can change them for one run, with no folder and no script:
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `configs` | the pairs in `sweep.yaml` | The pairs this run covers, comma-separated, each `agent:model@provider` |
+| `attempts` | as compiled | How many times each pair runs the suite |
+| `max_runs` | as compiled | The most cell runs this run starts; `0` is no cap |
+
+From the folder, `sweep.py run sweeps/<sut-name> --configs <pair or config_id>,... --attempts N --max-runs N` sets them for that run only. A pair that was not compiled is checked as compiling checks it: one that cannot run the system under test is planned as `skipped: unsupported_config`, never started. A choice that cannot be read (an unknown agent, the same pair twice, more than 60 cell runs) stops the run in its first step, before any cell starts. Every run saves the plan it used as `plan.json` in its results, with what differed from the compiled plan under `overrides`.
+
+The rest of the plan (the cases and their checks) is written into the parent runbook, where it can be read, and is fixed at compile time because the checks are compiled into the cell runbook. To change a case, edit its file, add 1 to its `revision`, then compile and register again.
+
 ## Step 9: Optional first run
 
 Offer a smoke sweep: the first two cases on the first two configurations that can run.
@@ -250,6 +264,7 @@ A cell takes roughly 5 to 30 minutes. Check every minute or two, not in a tight 
 | `report.html` | The report to open: gate, the test-case table grouped by case, the cell runs |
 | `sweep_report.json` | The data. `runs` holds one row per test case, configuration, setup and attempt, with `state` (is there a result) apart from `status` (the result). The gate under `sweep` and the `grid` are derived from those rows. Also `configurations`, `setups`, `cases`, `test_cases` and `cells` (the cell runs with versions, cost and duration) |
 | `sweep_report_schema.json` | The JSON Schema `sweep_report.json` follows |
+| `plan.json` | The plan this run used: the compiled plan with the run's own `configs`, `attempts` and `max_runs`; `overrides` lists what differed |
 | `grid.md` | The table as markdown |
 | `summary.md` | The orchestrator's half page |
 

@@ -3,6 +3,7 @@
 
 Runs inside the parent runbook's sandbox, and also locally for testing. Standard library only.
 
+    python3 sweep_parent.py plan                write the plan this run uses: the compiled plan with this run's overrides
     python3 sweep_parent.py launch              start the planned cells (idempotent per sweep_id)
     python3 sweep_parent.py wait                poll until every cell has ended; exit 3 = run it again
     python3 sweep_parent.py aggregate           build sweep_report.json, its schema, grid.md and report.html
@@ -13,6 +14,9 @@ Runs inside the parent runbook's sandbox, and also locally for testing. Standard
 
 Environment: JETTY_API_TOKEN (launch, wait, aggregate), RESULTS_DIR (default ./results),
 SWEEP_PLAN (default ./plan.json), SWEEP_ID (optional; minted when empty).
+`plan` also reads SWEEP_PLAN_BASE (the compiled plan, default ./plan.base.json), SWEEP_PLAN_SHA (its
+fingerprint, optional) and the overrides SWEEP_CONFIGS (agent:model[@provider], comma-separated),
+SWEEP_ATTEMPTS and SWEEP_MAX_RUNS. An override that is empty leaves the compiled value.
 
 Rows follow the TDD's aggregation rules, first match wins:
   1. no child started because of the run cap      -> skipped / budget
@@ -22,9 +26,11 @@ Rows follow the TDD's aggregation rules, first match wins:
   4. otherwise finished; verdict from the gating check entries "<case_id>.<check_id>"
 """
 
+import hashlib
 import html
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -41,7 +47,18 @@ SCHEMA_FILE = "sweep_report_schema.json"
 HTML_FILE = "report.html"
 REPORT_FILE = "sweep_report.json"
 GRID_FILE = "grid.md"
+PLAN_FILE = "plan.json"
 STILL_RUNNING = 3
+
+# The agent runtimes Jetty runs, and how each reports its version.
+AGENT_VERSION_CMD = {"claude-code": "claude --version", "codex": "codex --version", "gemini-cli": "gemini --version",
+                     "opencode": "opencode --version", "antigravity": "agy --version", "pi": "pi --version"}
+# The provider an agent uses when a configuration names none.
+DEFAULT_PROVIDER = {"codex": "openai", "gemini-cli": "google", "antigravity": "google", "opencode": "openrouter", "pi": "openrouter"}
+MCP_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}        # pi ships no MCP client
+MCP_TOKEN_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}  # each gets the server's bearer token
+# The most cell runs one sweep may start, whatever a run's overrides ask for.
+MAX_CELL_RUNS = 60
 
 
 def _ssl_context():
@@ -136,6 +153,152 @@ def api_from_env(plan):
     if not token:
         sys.exit("ABORT: JETTY_API_TOKEN is not set")
     return Api(plan.get("api_base") or "https://flows-api.jetty.io", token)
+
+
+# ----------------------------------------------------------------------------- configurations and the plan a run uses
+
+
+def parse_config(text):
+    """`agent:model[@provider]` -> a configuration. Raises ValueError when it is not written that way."""
+    text = text.strip()
+    if ":" not in text:
+        raise ValueError("A configuration is written agent:model (optionally agent:model@provider); got %r" % text)
+    agent, rest = text.split(":", 1)
+    model, _, provider = rest.partition("@")
+    agent, model = agent.strip(), model.strip()
+    if not agent or not model:
+        raise ValueError("A configuration is written agent:model (optionally agent:model@provider); got %r" % text)
+    if not provider:
+        provider = DEFAULT_PROVIDER.get(agent) or ("openrouter" if "/" in model else "anthropic")
+    short = model.split("/")[-1].replace("claude-", "") if agent == "claude-code" else model.split("/")[-1]
+    return {"config_id": "%s_%s" % (agent, slug(short)), "agent": agent, "model": model, "model_provider": provider.strip(), "snapshot": "python312-uv"}
+
+
+def split_configs(text):
+    return [parse_config(p) for p in re.split(r",(?=\s*[a-z][a-z-]*:)", text) if p.strip()]
+
+
+def config_text(cfg):
+    """A configuration the way it is typed: agent:model@provider."""
+    return "%s:%s@%s" % (cfg["agent"], cfg["model"], cfg["model_provider"])
+
+
+def support(sut, cfg):
+    """None when the pair can run this system under test, else the skip reason.
+    *sut* is the plan's: its type, and a `token_env` when an MCP server needs a bearer token."""
+    if sut.get("type") != "mcp":
+        return None
+    if cfg["agent"] not in MCP_AGENTS:
+        return "unsupported_config"
+    if sut.get("token_env") and cfg["agent"] not in MCP_TOKEN_AGENTS:
+        return "unsupported_config"
+    return None
+
+
+def plan_sha(plan):
+    """A fingerprint of a plan's content, whatever its whitespace or key order."""
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _given(value):
+    """An override as given: None when it is empty or a template variable nothing filled in."""
+    value = (value or "").strip()
+    return None if not value or value.startswith("{{") else value
+
+
+def _count(name, value, least):
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError("%s must be a whole number; got %r" % (name, value)) from None
+    if number < least:
+        raise ValueError("%s must be %d or more; got %d" % (name, least, number))
+    return number
+
+
+def effective_plan(base, configs=None, attempts=None, max_runs=None):
+    """The plan one run uses: the compiled plan *base* with that run's overrides.
+
+    Returns (plan, changes), where changes says in words what differs from the
+    compiled plan. A pair the compiled plan already has is taken as compiled
+    (its snapshot included); a new pair is checked the way compiling checks
+    it, so one that cannot run the system under test is planned as skipped
+    rather than started. Raises ValueError for an override that cannot be read,
+    an agent Jetty does not run, the same pair twice, or more than
+    MAX_CELL_RUNS cell runs.
+    """
+    plan = json.loads(json.dumps(base))
+    changes = []
+    configs, attempts, max_runs = _given(configs), _given(attempts), _given(max_runs)
+    if configs is not None:
+        compiled = {c["config_id"]: c for c in base["configs"]}
+        chosen = []
+        for cfg in split_configs(configs):
+            if cfg["agent"] not in AGENT_VERSION_CMD:
+                raise ValueError("%r is not an agent Jetty runs (%s)" % (cfg["agent"], ", ".join(sorted(AGENT_VERSION_CMD))))
+            known = compiled.get(cfg["config_id"])
+            if known and all(known.get(k) == cfg[k] for k in ("agent", "model", "model_provider")):
+                cfg = dict(known)
+            else:
+                cfg["skip_reason"] = support(base.get("sut") or {}, cfg)
+            if cfg["config_id"] in [c["config_id"] for c in chosen]:
+                raise ValueError("the configuration %s is named twice" % config_text(cfg))
+            chosen.append(cfg)
+        if not chosen:
+            raise ValueError("configs names no configuration")
+        if [config_text(c) for c in chosen] != [config_text(c) for c in base["configs"]]:
+            changes.append("configurations: %s (compiled: %s)" % (", ".join(config_text(c) for c in chosen),
+                                                                 ", ".join(config_text(c) for c in base["configs"])))
+        plan["configs"] = chosen
+    if attempts is not None:
+        number = _count("attempts", attempts, 1)
+        if number != int(base.get("attempts") or 1):
+            changes.append("attempts: %d (compiled: %d)" % (number, int(base.get("attempts") or 1)))
+        plan["attempts"] = number
+    if max_runs is not None:
+        number = _count("max_runs", max_runs, 0)
+        if number != int(base.get("max_runs") or 0):
+            changes.append("run cap: %d (compiled: %d)" % (number, int(base.get("max_runs") or 0)))
+        plan["max_runs"] = number
+    starting = len([c for c in build_cells(plan) if c["state"] == "planned"])
+    if starting > MAX_CELL_RUNS:
+        raise ValueError("this would start %d cell runs; one sweep starts at most %d. Lower attempts or max_runs, or name fewer configurations"
+                         % (starting, MAX_CELL_RUNS))
+    plan["overrides"] = changes
+    return plan, changes
+
+
+def cmd_plan():
+    """Write the plan this run uses to SWEEP_PLAN and to the results, from the compiled plan and the run's overrides."""
+    out = os.environ.get("SWEEP_PLAN") or "plan.json"
+    if read_json(rpath(STATE_FILE)) and read_json(out):
+        print("PLAN KEPT: this sweep has already started, so its plan is not changed.")
+        return 0
+    base = read_json(os.environ.get("SWEEP_PLAN_BASE") or "plan.base.json")
+    if not isinstance(base, dict) or not base.get("configs"):
+        print("ABORT: the compiled plan could not be read. Write it again exactly as the runbook gives it.")
+        return 2
+    want = (os.environ.get("SWEEP_PLAN_SHA") or "").strip()
+    if want and plan_sha(base) != want:
+        print("ABORT: the compiled plan is not the one in the runbook (fingerprint %s, expected %s). Write it again exactly as given."
+              % (plan_sha(base), want))
+        return 2
+    try:
+        plan, changes = effective_plan(base, os.environ.get("SWEEP_CONFIGS"), os.environ.get("SWEEP_ATTEMPTS"), os.environ.get("SWEEP_MAX_RUNS"))
+    except ValueError as e:
+        print("ABORT: %s" % e)
+        return 2
+    write_json(out, plan)
+    write_json(rpath(PLAN_FILE), plan)
+    cells = build_cells(plan)
+    print("PLAN OK: %d cases, %d configurations, %d attempt(s), run cap %s: %d cell runs start, %d skipped."
+          % (len(plan["cases"]), len(plan["configs"]), int(plan.get("attempts") or 1), plan.get("max_runs") or "none",
+             len([c for c in cells if c["state"] == "planned"]), len([c for c in cells if c["state"] == "skipped"])))
+    for cfg in plan["configs"]:
+        print("  %s%s" % (config_text(cfg), "  (skipped: %s)" % cfg["skip_reason"] if cfg.get("skip_reason") else ""))
+    for change in changes:
+        print("  OVERRIDE %s" % change)
+    return 0
 
 
 # ----------------------------------------------------------------------------- cells
@@ -1149,6 +1312,8 @@ def main(argv):
         print(__doc__)
         return 2
     cmd = argv[1]
+    if cmd == "plan":
+        return cmd_plan()
     if cmd == "launch":
         return cmd_launch() or 0
     if cmd == "wait":

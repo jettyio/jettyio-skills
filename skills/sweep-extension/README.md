@@ -17,12 +17,13 @@ It ships with the Jetty plugin; in Claude Code it is `/jetty:sweep-extension <ta
 
 ## How a sweep runs
 
-1. `sweep.py register` uploads `sweep_parent.py` and `plan.json`, then creates two Jetty tasks stamped `runbook_evals_version: 2`: `<sut-name>-sweep` (the parent) and `<sut-name>-sweep-cell`.
-2. `sweep.py run` starts the parent with a fresh `sweep_id`.
-3. The parent agent runs `sweep_parent.py launch`. It starts one cell per configuration and attempt with `POST /api/v1/run/<collection>/<cell task>`, overriding `agent`, `model`, `model_provider` and `snapshot`, and passing `sweep_id` both as a variable and as a top-level init param. Cells past the run cap and unsupported configurations are recorded as skipped.
-4. Each cell agent carries out the whole suite in one sandbox and saves files. After it exits, Jetty runs every case check, named `<case_id>.<check_id>`.
-5. `sweep_parent.py wait` polls. A cell that ends with no verdict is started once more, then recorded as an error.
-6. `sweep_parent.py aggregate` reads each cell's run record, manifest and check entries and writes `sweep_report.json`, `sweep_report_schema.json`, `grid.md` and `report.html`. Every code check of a cell is one test case. `runs` in the report holds one row per test case, configuration and attempt; the gate and the grid are derived from those rows. `sweep_parent.py rebuild` regenerates those files from a fetched `sweep_state.json` without starting anything. The parent's own `gate` check makes its verdict the sweep's gate.
+1. `sweep.py register` uploads `sweep_parent.py`, then creates two Jetty tasks stamped `runbook_evals_version: 2`: `<sut-name>-sweep` (the parent) and `<sut-name>-sweep-cell`.
+2. `sweep.py run` starts the parent with a fresh `sweep_id`. The parent runbook holds the compiled plan as text, and the parent task holds `configs`, `attempts` and `max_runs` as parameters a run may change.
+3. The parent agent writes the plan out and runs `sweep_parent.py plan`, which checks the plan against its fingerprint, applies the run's choices, and saves the plan the run uses as `plan.json` in the results. A choice it cannot read stops the run there.
+4. The parent agent runs `sweep_parent.py launch`. It starts one cell per configuration and attempt with `POST /api/v1/run/<collection>/<cell task>`, overriding `agent`, `model`, `model_provider` and `snapshot`, and passing `sweep_id` both as a variable and as a top-level init param. Cells past the run cap and unsupported configurations are recorded as skipped.
+5. Each cell agent carries out the whole suite in one sandbox and saves files. After it exits, Jetty runs every case check, named `<case_id>.<check_id>`.
+6. `sweep_parent.py wait` polls. A cell that ends with no verdict is started once more, then recorded as an error.
+7. `sweep_parent.py aggregate` reads each cell's run record, manifest and check entries and writes `sweep_report.json`, `sweep_report_schema.json`, `grid.md` and `report.html`. Every code check of a cell is one test case. `runs` in the report holds one row per test case, configuration and attempt; the gate and the grid are derived from those rows. `sweep_parent.py rebuild` regenerates those files from a fetched `sweep_state.json` without starting anything. The parent's own `gate` check makes its verdict the sweep's gate.
 
 ## Running the tests
 

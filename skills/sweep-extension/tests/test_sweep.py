@@ -80,6 +80,83 @@ class Plan(unittest.TestCase):
         self.assertEqual([c["agent"] for c in sweep.split_configs("claude-code:claude-sonnet-5-5,codex:gpt-6.1-sol")], ["claude-code", "codex"])
 
 
+class RunChoices(unittest.TestCase):
+    """What one run may change (configurations, attempts, run cap) on top of the compiled plan."""
+
+    def base(self, **kw):
+        p = plan(**kw)
+        p["configs"] = [dict(sp.parse_config("claude-code:anthropic/claude-sonnet-5.5"), skip_reason=None, snapshot="custom-snap"),
+                        dict(sp.parse_config("codex:gpt-6.1-sol"), skip_reason=None)]
+        return p
+
+    def test_no_override_is_the_compiled_plan(self):
+        base = self.base(max_runs=4)
+        for given in ({}, {"configs": "", "attempts": " ", "max_runs": None}, {"configs": "{{configs}}", "attempts": "{{attempts}}"},
+                      {"configs": ",".join(sp.config_text(c) for c in base["configs"]), "attempts": "1", "max_runs": "4"}):
+            got, changes = sp.effective_plan(base, **given)
+            self.assertEqual((changes, got["configs"], got["attempts"], got["max_runs"]), ([], base["configs"], 1, 4), given)
+        self.assertEqual(base, self.base(max_runs=4))  # the compiled plan itself is never changed
+
+    def test_a_run_can_drop_a_pair_and_change_attempts_and_the_cap(self):
+        got, changes = sp.effective_plan(self.base(), "codex:gpt-6.1-sol@openai", "2", "1")
+        self.assertEqual(([c["config_id"] for c in got["configs"]], got["attempts"], got["max_runs"]), (["codex_gpt-6-1-sol"], 2, 1))
+        self.assertEqual(len(changes), 3)
+        self.assertEqual([(c["state"], c["skip_reason"]) for c in sp.build_cells(got)], [("planned", None), ("skipped", "budget")])
+
+    def test_a_compiled_pair_keeps_its_snapshot_and_a_new_pair_is_checked(self):
+        got, _ = sp.effective_plan(self.base(), "claude-code:anthropic/claude-sonnet-5.5@openrouter,pi:glm-5.4,opencode:z-ai/glm-5.4")
+        by_id = {c["config_id"]: c for c in got["configs"]}
+        self.assertEqual(by_id["claude-code_sonnet-5-5"]["snapshot"], "custom-snap")
+        # The system under test is an MCP server and pi has no MCP client: planned, shown, never started.
+        self.assertEqual((by_id["pi_glm-5-4"]["skip_reason"], by_id["opencode_glm-5-4"]["skip_reason"]), ("unsupported_config", None))
+        self.assertEqual([c["state"] for c in sp.build_cells(got)], ["planned", "skipped", "planned"])
+        # The same model through another provider is another pair, not the compiled one.
+        other, changes = sp.effective_plan(self.base(), "claude-code:anthropic/claude-sonnet-5.5@anthropic")
+        self.assertEqual((other["configs"][0]["snapshot"], len(changes)), ("python312-uv", 1))
+
+    def test_choices_that_cannot_be_read_are_refused(self):
+        for given, word in (({"configs": "sonnet"}, "agent:model"), ({"configs": "cursor:gpt-6.1-sol"}, "not an agent"),
+                            ({"configs": "codex:gpt-6.1-sol,codex:gpt-6.1-sol@openai"}, "twice"), ({"attempts": "two"}, "whole number"),
+                            ({"attempts": "0"}, "1 or more"), ({"max_runs": "-1"}, "0 or more"), ({"attempts": "40"}, "at most")):
+            with self.assertRaises(ValueError) as caught:
+                sp.effective_plan(self.base(), **given)
+            self.assertIn(word, str(caught.exception), given)
+        # The cap is what keeps a large number of attempts affordable.
+        got, _ = sp.effective_plan(self.base(), attempts="40", max_runs="6")
+        self.assertEqual(len([c for c in sp.build_cells(got) if c["state"] == "planned"]), 6)
+
+    def test_the_plan_step_writes_the_plan_a_run_uses_and_refuses_a_changed_copy(self):
+        base = self.base(max_runs=4)
+        block, fingerprint = sweep.plan_block(base)
+        written = json.loads(block.split("<<'%s'\n" % sweep.PLAN_HEREDOC, 1)[1].rsplit("\n%s\n" % sweep.PLAN_HEREDOC, 1)[0])
+        self.assertEqual((written, sp.plan_sha(written)), (base, fingerprint))
+        self.assertEqual(sp.plan_sha(json.loads(json.dumps(base, indent=4, sort_keys=True))), fingerprint)  # whitespace and key order do not matter
+        keep = dict(os.environ)
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                results = os.path.join(tmp, "results")
+                os.environ.update(RESULTS_DIR=results, SWEEP_PLAN=os.path.join(tmp, "plan.json"), SWEEP_PLAN_BASE=os.path.join(tmp, "plan.base.json"),
+                                  SWEEP_PLAN_SHA=fingerprint, SWEEP_CONFIGS="codex:gpt-6.1-sol", SWEEP_ATTEMPTS="{{attempts}}", SWEEP_MAX_RUNS="")
+                sp.write_json(os.environ["SWEEP_PLAN_BASE"], dict(base, attempts=3))
+                self.assertEqual(sp.cmd_plan(), 2)          # not the plan the runbook gave
+                self.assertFalse(os.path.exists(os.environ["SWEEP_PLAN"]))
+                sp.write_json(os.environ["SWEEP_PLAN_BASE"], base)
+                self.assertEqual(sp.cmd_plan(), 0)
+                used = sp.read_json(os.environ["SWEEP_PLAN"])
+                self.assertEqual(([c["config_id"] for c in used["configs"]], used["attempts"], len(used["overrides"])), (["codex_gpt-6-1-sol"], 1, 1))
+                self.assertEqual(sp.read_json(os.path.join(results, sp.PLAN_FILE)), used)   # the run keeps a record of it
+                os.environ["SWEEP_CONFIGS"] = "cursor:x"
+                self.assertEqual(sp.cmd_plan(), 2)
+                # Once the sweep has started, a second call changes nothing.
+                sp.write_json(os.path.join(results, sp.STATE_FILE), {"sweep_id": "s", "cells": []})
+                os.environ["SWEEP_CONFIGS"] = "claude-code:anthropic/claude-sonnet-5.5"
+                self.assertEqual(sp.cmd_plan(), 0)
+                self.assertEqual(sp.read_json(os.environ["SWEEP_PLAN"]), used)
+            finally:
+                os.environ.clear()
+                os.environ.update(keep)
+
+
 class Runs(unittest.TestCase):
     """One run row per test case (a code check), configuration and attempt."""
 

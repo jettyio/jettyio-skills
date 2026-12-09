@@ -11,7 +11,7 @@
     sweep.py compile DIR [--variant NAME --cases a,b --configs x,y]   write both runbooks and plan.json
     sweep.py validate DIR [--variant NAME]     structural validation of everything written
     sweep.py register DIR [--variant NAME]     upload the orchestrator and plan, create or update both tasks
-    sweep.py run DIR [--variant NAME]          start the sweep (one parent run); prints the run id
+    sweep.py run DIR [--variant NAME] [--configs a:m,b:m --attempts N --max-runs N]   start the sweep (one parent run); the options change this run only
     sweep.py status DIR RUN_ID [--variant NAME]
     sweep.py fetch DIR RUN_ID [--variant NAME] download the sweep's results into results/<sweep_id>/
     sweep.py batch "TARGET, configs=a:m,b:m, cases=generate, attempts=1, max_runs=8"
@@ -115,13 +115,12 @@ SHORTLIST_SKIP = re.compile(r"legal|vision|image|audio|tts|embed|guard|cyber|ban
 # antigravity serves its own catalogue and only through a Gemini API key, so it does not take the OpenRouter id.
 ANTIGRAVITY_MODEL = "gemini-3.7-flash"
 DEFAULT_PARENT = {"agent": "claude-code", "model": "anthropic/claude-haiku-5.5", "model_provider": "openrouter"}
-DEFAULT_PROVIDER = {"codex": "openai", "gemini-cli": "google", "antigravity": "google", "opencode": "openrouter", "pi": "openrouter"}
+DEFAULT_PROVIDER = sp.DEFAULT_PROVIDER
 # What mise's runbook step does with `mcp_servers` (mise/flows/steps/execute_runbook.py and the runners).
 # codex, and the token for opencode, need the mise change "codex and opencode: MCP servers with tokens" deployed.
-MCP_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}        # pi ships no MCP client
-MCP_TOKEN_AGENTS = {"claude-code", "codex", "gemini-cli", "antigravity", "opencode"}  # each gets the server's bearer token
-AGENT_VERSION_CMD = {"claude-code": "claude --version", "codex": "codex --version", "gemini-cli": "gemini --version",
-                     "opencode": "opencode --version", "antigravity": "agy --version", "pi": "pi --version"}
+MCP_AGENTS = sp.MCP_AGENTS
+MCP_TOKEN_AGENTS = sp.MCP_TOKEN_AGENTS
+AGENT_VERSION_CMD = sp.AGENT_VERSION_CMD
 WRITE_VERBS = {"delete", "remove", "drop", "send", "create", "update", "set", "write", "post", "put", "patch", "run",
                "pause", "resume", "activate", "add", "cancel", "kill", "destroy", "publish", "deploy", "install", "push",
                "rm", "apply", "exec", "init", "login", "logout", "upgrade", "uninstall", "edit", "merge", "close", "sync"}
@@ -1155,31 +1154,22 @@ def shortlist_configs(everything=False):
 
 def parse_config(text):
     """`agent:model[@provider]` -> a configuration."""
-    text = text.strip()
-    if ":" not in text:
-        die("A configuration is written agent:model (optionally agent:model@provider); got %r" % text)
-    agent, rest = text.split(":", 1)
-    model, _, provider = rest.partition("@")
-    agent, model = agent.strip(), model.strip()
-    if not provider:
-        provider = DEFAULT_PROVIDER.get(agent) or ("openrouter" if "/" in model else "anthropic")
-    short = model.split("/")[-1].replace("claude-", "") if agent == "claude-code" else model.split("/")[-1]
-    return {"config_id": "%s_%s" % (agent, slug(short)), "agent": agent, "model": model, "model_provider": provider.strip(), "snapshot": "python312-uv"}
+    try:
+        return sp.parse_config(text)
+    except ValueError as e:
+        die(str(e))
 
 
 def split_configs(text):
-    return [parse_config(p) for p in re.split(r",(?=\s*[a-z][a-z-]*:)", text) if p.strip()]
+    try:
+        return sp.split_configs(text)
+    except ValueError as e:
+        die(str(e))
 
 
 def support(target, cfg):
     """None when the pair can run this system under test, else the skip reason."""
-    if target["type"] != "mcp":
-        return None
-    if cfg["agent"] not in MCP_AGENTS:
-        return "unsupported_config"
-    if target.get("needs_token") and cfg["agent"] not in MCP_TOKEN_AGENTS:
-        return "unsupported_config"
-    return None
+    return sp.support({"type": target["type"], "token_env": target.get("token_env") or target.get("needs_token")}, cfg)
 
 
 def sut_block(target):
@@ -1625,13 +1615,29 @@ def parent_frontmatter(ctx):
             "code_checks": {"timeout_sec": 120}}
 
 
-def parent_vars(ctx, script_path="", plan_path=""):
-    return {"prompt": "Execute the runbook.", "results_dir": "/app/results", "sweep_id": "", "collection": ctx["collection"],
-            "cell_task": ctx["cell_task"], "api_base": API_BASE, "parent_script_path": script_path, "plan_path": plan_path, "wait_block_sec": "300"}
+def parent_vars(ctx, script_path=""):
+    """The parent task's template variables. `configs`, `attempts` and `max_runs` are what a run may change:
+    they default to what was compiled and show in the run form."""
+    return {"prompt": "Execute the runbook.", "results_dir": "/app/results", "sweep_id": "",
+            "configs": ",".join(sp.config_text(c) for c in ctx["configs"]), "attempts": str(ctx["attempts"]), "max_runs": str(ctx["max_runs"]),
+            "collection": ctx["collection"], "cell_task": ctx["cell_task"], "api_base": API_BASE,
+            "parent_script_path": script_path, "wait_block_sec": "300"}
+
+
+PLAN_HEREDOC = "SWEEP_PLAN_JSON"
+
+
+def plan_block(plan):
+    """The shell lines that write the compiled plan in the parent's sandbox. The plan travels in the runbook
+    itself, so whoever can read the runbook can read the plan; its fingerprint catches a copy that changed it."""
+    return ("cat > /app/work/plan.base.json <<'%s'\n%s\n%s\n" % (PLAN_HEREDOC, json.dumps(plan, indent=1), PLAN_HEREDOC),
+            sp.plan_sha(plan))
 
 
 def compile_parent(ctx):
     sut = ctx["sweep"]["system_under_test"]
+    defaults = parent_vars(ctx)
+    write_plan, fingerprint = plan_block(plan_json(ctx))
     run = "cd /app/work && RESULTS_DIR={{results_dir}} SWEEP_PLAN=/app/work/plan.json SWEEP_ID=\"{{sweep_id}}\" WAIT_BLOCK_SEC={{wait_block_sec}} python3 sweep_parent.py"
     p = []
     p.append("---\n%s\n---\n" % yaml_block(parent_frontmatter(ctx)))
@@ -1648,6 +1654,7 @@ def compile_parent(ctx):
              "| `{{results_dir}}/sweep_report.json` | The same data: every code check of a cell is a test case, a row whose cell values are its results per configuration |\n"
              "| `{{results_dir}}/sweep_report_schema.json` | The JSON Schema that `sweep_report.json` follows |\n"
              "| `{{results_dir}}/grid.md` | The same table as markdown, then the cell runs |\n"
+             "| `{{results_dir}}/plan.json` | The plan this run used: the compiled plan with this run's configurations, attempts and run cap |\n"
              "| `{{results_dir}}/summary.md` | Half a page written by you from `sweep_parent.py digest` |\n"
              "| `{{results_dir}}/checklist.json` | Your Checklist results (Step 6) |\n"
              "| `{{results_dir}}/validation_report.json` | Evaluation report v2, written last by `sweep_parent.py report` |\n")
@@ -1660,18 +1667,30 @@ def compile_parent(ctx):
              "| Cell task | `{{cell_task}}` | `%s` | The task every cell runs |\n"
              "| Jetty API | `{{api_base}}` | `%s` | Jetty API base URL |\n"
              "| Script path | `{{parent_script_path}}` | set at registration | Jetty storage path of `sweep_parent.py` |\n"
-             "| Plan path | `{{plan_path}}` | set at registration | Jetty storage path of `plan.json` |\n"
              "| Wait block | `{{wait_block_sec}}` | `300` | Seconds one `wait` call blocks before it exits 3 |\n"
-             % (ctx["collection"], ctx["cell_task"], API_BASE))
+             "| Configurations | `{{configs}}` | `%s` | The agent and model pairs this run covers, comma-separated, each `agent:model@provider`. Change it to run fewer pairs or other ones |\n"
+             "| Attempts | `{{attempts}}` | `%s` | How many times each pair runs the suite |\n"
+             "| Run cap | `{{max_runs}}` | `%s` | The most cell runs this run starts; the rest are recorded as skipped. `0` is no cap |\n"
+             % (ctx["collection"], ctx["cell_task"], API_BASE, defaults["configs"], defaults["attempts"], defaults["max_runs"]))
+    p.append("The last three are this run's choices. Everything else about the sweep (the test cases and their checks) is in the plan "
+             "in Step 1 and in the cell task's runbook, and changes only by compiling and registering again.\n")
     p.append("---\n\n## Step 1: Setup\n")
     p.append("```bash\nmkdir -p {{results_dir}} /app/work\ncd /app/work\n"
              "test -n \"$JETTY_API_TOKEN\" || { echo \"ABORT: JETTY_API_TOKEN is not set\"; exit 1; }\n"
-             "for pair in \"sweep_parent.py|{{parent_script_path}}\" \"plan.json|{{plan_path}}\"; do\n"
-             "  name=\"${pair%%|*}\"; path=\"${pair#*|}\"\n"
-             "  enc=\"$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=\"\"))' \"$path\")\"\n"
-             "  curl -sSf -A \"sweep-extension/0.1\" -H \"Authorization: Bearer $JETTY_API_TOKEN\" \"{{api_base}}/api/v1/file/$enc\" -o \"$name\" \\\n"
-             "    || { echo \"ABORT: could not download $name from $path\"; exit 1; }\n"
-             "done\npython3 -m py_compile sweep_parent.py && python3 -c 'import json; p=json.load(open(\"plan.json\")); print(\"plan ok:\", len(p[\"cases\"]), \"cases,\", len(p[\"configs\"]), \"configurations\")'\n```\n")
+             "enc=\"$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=\"\"))' \"{{parent_script_path}}\")\"\n"
+             "curl -sSf -A \"sweep-extension/0.1\" -H \"Authorization: Bearer $JETTY_API_TOKEN\" \"{{api_base}}/api/v1/file/$enc\" -o sweep_parent.py \\\n"
+             "  || { echo \"ABORT: could not download sweep_parent.py from {{parent_script_path}}\"; exit 1; }\n"
+             "python3 -m py_compile sweep_parent.py && echo \"orchestrator ok\"\n```\n")
+    p.append("Then write the compiled plan and let the script apply this run's choices. Run this block exactly as written: "
+             "the plan is data, so copy it character for character.\n")
+    p.append("```bash\n%s"
+             "cd /app/work && RESULTS_DIR={{results_dir}} SWEEP_PLAN=/app/work/plan.json SWEEP_PLAN_BASE=/app/work/plan.base.json SWEEP_PLAN_SHA=%s \\\n"
+             "  SWEEP_CONFIGS=\"{{configs}}\" SWEEP_ATTEMPTS=\"{{attempts}}\" SWEEP_MAX_RUNS=\"{{max_runs}}\" python3 sweep_parent.py plan\n```\n"
+             % (write_plan, fingerprint))
+    p.append("It prints `PLAN OK` with the pairs that will run, and one `OVERRIDE` line for each choice that differs from the compiled plan. "
+             "`ABORT` means the plan was copied wrong or a choice cannot be read (it says which): fix the copy and run the block again, "
+             "but never change `{{configs}}`, `{{attempts}}` or `{{max_runs}}` yourself. If it still aborts, stop and report the line it printed. "
+             "The plan this run uses is saved as `{{results_dir}}/plan.json`.\n")
     p.append("---\n\n## Step 2: Start the Cells\n")
     p.append("```bash\n%s launch\n```\n" % run)
     p.append("It starts one cell run per configuration and attempt, up to the run cap. Cells past the cap and configurations the plan marks "
@@ -1702,7 +1721,7 @@ def compile_parent(ctx):
              "finish, in this sandbox: you do not run them.** They read `/app/work`, so leave it in place. The `gate` check fails when the "
              "sweep's gate fails: this run's verdict is the sweep's gate, so a failing verdict here can be the correct result.\n")
     checks = [("outputs-exist", "Every required output file exists and is non-empty",
-               "for f in report.html sweep_report.json sweep_report_schema.json grid.md summary.md; do test -s {{results_dir}}/$f || { echo \"missing $f\"; exit 1; }; done"),
+               "for f in plan.json report.html sweep_report.json sweep_report_schema.json grid.md summary.md; do test -s {{results_dir}}/$f || { echo \"missing $f\"; exit 1; }; done"),
               ("report-valid", "sweep_report.json follows its schema and no row mixes state and verdict", "cd /app/work && RESULTS_DIR={{results_dir}} SWEEP_PLAN=/app/work/plan.json python3 sweep_parent.py check report-valid"),
               ("rows-complete", "One table row for every code check of the cell runbook, with a value for every configuration and attempt", "cd /app/work && RESULTS_DIR={{results_dir}} SWEEP_PLAN=/app/work/plan.json python3 sweep_parent.py check rows-complete"),
               ("html-report", "report.html lists every test case", "cd /app/work && RESULTS_DIR={{results_dir}} SWEEP_PLAN=/app/work/plan.json python3 sweep_parent.py check html-report"),
@@ -1891,7 +1910,11 @@ def validate(ctx):
     if len({c["config_id"] for c in ctx["configs"]}) != len(ctx["configs"]):
         problems.append("sweep.yaml: two configurations share a config_id")
     try:
-        json.load(open(os.path.join(out, "plan.json"), encoding="utf-8"))
+        plan_text = open(os.path.join(out, "plan.json"), encoding="utf-8").read()
+        json.loads(plan_text)
+        # The plan is written into the parent runbook, where `{{` starts a template variable and the heredoc word ends the plan.
+        if "{{" in plan_text or PLAN_HEREDOC in plan_text:
+            problems.append("plan.json holds `{{` or `%s` (in a case or check name), which cannot be written into the parent runbook" % PLAN_HEREDOC)
     except (OSError, ValueError):
         problems.append("plan.json does not parse")
     if problems:
@@ -2019,18 +2042,32 @@ def cmd_register(args):
             % (ctx["collection"], ", ".join(missing)), 4)
     out = ctx["out"]
     script_path = upload(api, os.path.join(HERE, "sweep_parent.py"))
-    plan_path = upload(api, os.path.join(out, "plan.json"))
-    print("Uploaded sweep_parent.py and plan.json")
+    print("Uploaded sweep_parent.py (the plan is in the parent runbook)")
     sut = ctx["sweep"]["system_under_test"]
     cell = open(os.path.join(out, "RUNBOOK.cell.md"), encoding="utf-8").read()
     parent = open(os.path.join(out, "RUNBOOK.parent.md"), encoding="utf-8").read()
     put_task(api, ctx["collection"], task_body(ctx["cell_task"], "One cell of the %s sweep: one agent and model pair runs the whole test suite; "
                                                "Jetty runs every case check after the agent exits." % sut["name"], cell, cell_vars(ctx), 3600))
     put_task(api, ctx["collection"], task_body(ctx["parent_task"], "Compatibility sweep of %s: starts one cell per configuration, waits, and "
-                                               "builds the grid and the gate." % sut["name"], parent, parent_vars(ctx, script_path, plan_path), 7200))
+                                               "builds the grid and the gate." % sut["name"], parent, parent_vars(ctx, script_path), 7200))
     variant = (" --variant %s" % ctx["variant"]) if ctx["variant"] else ""
     print("Registered. Start the sweep with:\n  python3 %s run %s%s" % (os.path.relpath(os.path.abspath(__file__)), args.dir, variant))
     return 0
+
+
+def run_overrides(ctx, args):
+    """What `run` was asked to change for this one run, as the parent task's variables.
+    A configuration is named by its config_id in this sweep or written out as agent:model[@provider]."""
+    chosen = {}
+    if getattr(args, "configs", None):
+        by_id = {c["config_id"]: sp.config_text(c) for c in ctx["configs"]}
+        parts = [p.strip() for p in re.split(r",(?=\s*[a-z][a-z-]*[:_])", args.configs) if p.strip()]
+        chosen["configs"] = ",".join(by_id.get(part, part) for part in parts)
+    if getattr(args, "attempts", None):
+        chosen["attempts"] = str(args.attempts)
+    if getattr(args, "max_runs", None):
+        chosen["max_runs"] = str(args.max_runs)
+    return chosen
 
 
 def cmd_run(args):
@@ -2042,6 +2079,18 @@ def cmd_run(args):
     variables = dict(task["workflow"]["init_params"]["vars"])
     sweep_id = "swp_%s_%s" % (time.strftime("%Y%m%d%H%M%S", time.gmtime()), uuid.uuid4().hex[:4])
     variables["sweep_id"] = sweep_id
+    # This run's own choices, checked here the way the parent will check them.
+    chosen = run_overrides(ctx, args)
+    if chosen:
+        if "configs" not in variables:
+            die("Task %s was registered before runs could choose their configurations. Run `sweep.py compile` and `register` again." % ctx["parent_task"])
+        try:
+            _plan, changes = sp.effective_plan(plan_json(ctx), chosen.get("configs"), chosen.get("attempts"), chosen.get("max_runs"))
+        except ValueError as e:
+            die(str(e))
+        variables.update(chosen)
+        for change in changes:
+            print("This run only: %s" % change)
     status, resp = api.json("POST", "/api/v1/run/%s/%s" % (ctx["collection"], ctx["parent_task"]), {"init_params": {"vars": variables, "sweep_id": sweep_id}})
     wf = (resp or {}).get("workflow_id") if isinstance(resp, dict) else None
     if not wf:
@@ -2142,6 +2191,7 @@ def main():
         s.add_argument("--cases")
         s.add_argument("--configs")
         s.add_argument("--max-runs", dest="max_runs")
+        s.add_argument("--attempts")
         s.set_defaults(fn=fn)
         return s
 
