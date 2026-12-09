@@ -189,16 +189,51 @@ def config_text(cfg):
     return "%s:%s@%s" % (cfg["agent"], cfg["model"], cfg["model_provider"])
 
 
-def support(sut, cfg):
-    """None when the pair can run this system under test, else the skip reason.
+# Through Cloudflare AI Gateway (`@cloudflare`) an agent reaches only the vendors whose wire it speaks, and Jetty
+# routes Anthropic and OpenAI models only. gemini-cli and antigravity do not go through the gateway at all.
+# (mise: each runner's `cloudflare_vendors`.)
+CLOUDFLARE_VENDORS = {"claude-code": {"anthropic"}, "codex": {"openai"}, "opencode": {"anthropic", "openai"}, "pi": {"anthropic", "openai"}}
+
+
+def model_vendor(model):
+    """`anthropic`, `openai`, `google` or None, read from the model id the way Jetty reads it: by its last part."""
+    tail = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if "claude" in tail:
+        return "anthropic"
+    if tail.startswith(("gpt", "o1", "o3", "o4", "chatgpt")):
+        return "openai"
+    if tail.startswith("gemini"):
+        return "google"
+    return None
+
+
+def why_unsupported(sut, cfg):
+    """Why this pair cannot run this system under test, in words, or None when it can.
     *sut* is the plan's: its type, and a `token_env` when an MCP server needs a bearer token."""
+    agent = cfg["agent"]
+    if (cfg.get("model_provider") or "").strip().lower() == "cloudflare":
+        vendors = CLOUDFLARE_VENDORS.get(agent)
+        if not vendors:
+            return "%s does not route through Cloudflare AI Gateway (%s do)" % (agent, ", ".join(sorted(CLOUDFLARE_VENDORS)))
+        vendor = model_vendor(cfg.get("model"))
+        if vendor not in vendors:
+            able = sorted(a for a, v in CLOUDFLARE_VENDORS.items() if vendor in v)
+            names = {"anthropic": "Anthropic", "openai": "OpenAI", "google": "Google"}
+            return ("through Cloudflare AI Gateway %s runs %s models only, and %s is %s"
+                    % (agent, " and ".join(names[v] for v in sorted(vendors)), cfg.get("model"),
+                       ("from %s (%s can run it there)" % (names[vendor], ", ".join(able)) if able else "not a model the gateway routes")))
     if sut.get("type") != "mcp":
         return None
-    if cfg["agent"] not in MCP_AGENTS:
-        return "unsupported_config"
-    if sut.get("token_env") and cfg["agent"] not in MCP_TOKEN_AGENTS:
-        return "unsupported_config"
+    if agent not in MCP_AGENTS:
+        return "%s has no MCP client" % agent
+    if sut.get("token_env") and agent not in MCP_TOKEN_AGENTS:
+        return "%s cannot be given the MCP server's token" % agent
     return None
+
+
+def support(sut, cfg):
+    """None when the pair can run this system under test, else the skip reason."""
+    return "unsupported_config" if why_unsupported(sut, cfg) else None
 
 
 def plan_sha(plan):
@@ -312,7 +347,8 @@ def cmd_plan():
           % (len(plan["cases"]), len(plan["configs"]), int(plan.get("attempts") or 1), plan.get("max_runs") or "none",
              len([c for c in cells if c["state"] == "planned"]), len([c for c in cells if c["state"] == "skipped"])))
     for cfg in plan["configs"]:
-        print("  %s%s" % (config_text(cfg), "  (skipped: %s)" % cfg["skip_reason"] if cfg.get("skip_reason") else ""))
+        why = why_unsupported(plan.get("sut") or {}, cfg) if cfg.get("skip_reason") else None
+        print("  %s%s" % (config_text(cfg), "  (skipped: %s%s)" % (cfg["skip_reason"], ": " + why if why else "") if cfg.get("skip_reason") else ""))
     for change in changes:
         print("  OVERRIDE %s" % change)
     return 0
